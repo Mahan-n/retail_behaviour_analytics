@@ -25,36 +25,35 @@ CROWD_THRESHOLDS = {
 REF_WIDTH = 1280.0
 REF_HEIGHT = 720.0
 
-# Store Floor Zones (Polygon coordinates & label positions)
 ZONES_CONFIG = [
     {
         "name": "Area 1 (A1)",
         "short": "A1",
-        "poly": np.array([[615, 115], [1165, 235], [1025, 495], [535, 295]]),
-        "label_pos": (875, 225),
+        "poly": np.array([[398, 597], [119, 105], [350, 63], [798, 361], [402, 596]]),
+        "label_pos": (413, 344),
     },
     {
         "name": "Area 2 (A2)",
         "short": "A2",
-        "poly": np.array([[285, 85], [615, 115], [535, 295], [235, 185]]),
-        "label_pos": (300, 75),
+        "poly": np.array([[81, 43], [121, 103], [503, 18], [457, 9], [85, 40]]),
+        "label_pos": (249, 42),
     },
     {
         "name": "Area 3 (A3)",
         "short": "A3",
-        "poly": np.array([[235, 185], [535, 295], [785, 435], [465, 650]]),
-        "label_pos": (455, 360),
+        "poly": np.array([[354, 58], [568, 16], [986, 235], [798, 357]]),
+        "label_pos": (676, 166),
     },
     {
         "name": "Register",
         "short": "Register",
-        "poly": np.array([[30, 155], [235, 185], [325, 520], [115, 510]]),
-        "label_pos": (20, 210),
+        "poly": np.array([[7, 200], [153, 167], [350, 518], [134, 611], [8, 203]]),
+        "label_pos": (130, 339),
     },
     {
         "name": "Entrance",
         "short": "Entrance",
-        "poly": np.array([[785, 435], [1065, 515], [965, 710], [685, 650]]),
-        "label_pos": (1010, 625),
+        "poly": np.array([[947, 456], [689, 644], [834, 710], [1061, 557], [951, 456]]),
+        "label_pos": (896, 564),
     },
 ]
