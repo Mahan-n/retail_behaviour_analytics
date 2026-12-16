@@ -2,6 +2,8 @@ import os
 import sys
 import cv2
 import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
 import supervision as sv
 from ultralytics import YOLO
 from collections import defaultdict
@@ -127,8 +129,57 @@ def initialize_zones(width: int, height: int):
             "zone": zone_obj,
             "threshold": config.CROWD_THRESHOLDS.get(z["name"], 4),
             "dwell_frames": defaultdict(int),
+            "alert_frames": 0,
         })
     return zones
+
+
+def save_heatmap(background_frame: np.ndarray, heatmap_grid: np.ndarray):
+    """Blend Gaussian-smoothed customer foot-traffic density onto the store layout."""
+    heatmap_blur = cv2.GaussianBlur(heatmap_grid, (61, 61), 0)
+    heatmap_norm = cv2.normalize(heatmap_blur, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+    heatmap_color = cv2.applyColorMap(heatmap_norm, cv2.COLORMAP_JET)
+    blended = cv2.addWeighted(background_frame, 0.58, heatmap_color, 0.42, 0)
+    cv2.imwrite(config.HEATMAP_PATH, blended)
+
+
+def save_reports(zones: list, fps: float):
+    """Export zone engagement metrics to CSV and generate a summary dwell-time bar chart."""
+    rows = []
+    for z in zones:
+        dwell_seconds = [frames / fps for frames in z["dwell_frames"].values()]
+        unique_visitors = len(dwell_seconds)
+        total_dwell = round(sum(dwell_seconds), 2)
+        avg_dwell = round(float(np.mean(dwell_seconds)), 2) if dwell_seconds else 0.0
+        max_dwell = round(float(np.max(dwell_seconds)), 2) if dwell_seconds else 0.0
+        alert_duration_sec = round(z["alert_frames"] / fps, 2)
+
+        rows.append({
+            "Zone": z["name"],
+            "Unique_Visitors": unique_visitors,
+            "Total_Dwell_Sec": total_dwell,
+            "Avg_Dwell_Sec": avg_dwell,
+            "Max_Dwell_Sec": max_dwell,
+            "Crowd_Alert_Sec": alert_duration_sec,
+        })
+
+    df = pd.DataFrame(rows)
+    df.to_csv(config.REPORT_CSV_PATH, index=False)
+
+    plt.figure(figsize=(8, 4.5))
+    bars = plt.bar(df["Zone"], df["Avg_Dwell_Sec"], color=["#1f77b4", "#2ca02c", "#ff7f0e", "#d62728", "#9467bd"])
+    plt.title("Average Customer Dwell Time by Store Zone", fontsize=13, fontweight="bold")
+    plt.xlabel("Store Zone", fontsize=11)
+    plt.ylabel("Average Dwell Time (Seconds)", fontsize=11)
+    plt.grid(axis="y", linestyle="--", alpha=0.5)
+
+    for bar in bars:
+        height = bar.get_height()
+        plt.text(bar.get_x() + bar.get_width() / 2.0, height + 0.15, f"{height:.1f}s", ha="center", va="bottom", fontsize=9)
+
+    plt.tight_layout()
+    plt.savefig(config.CHART_PATH, dpi=150)
+    plt.close()
 
 
 def run_analytics():
@@ -148,11 +199,16 @@ def run_analytics():
     video_writer = cv2.VideoWriter(config.OUTPUT_VIDEO_PATH, fourcc, fps, (width, height))
 
     zones = initialize_zones(width, height)
+    heatmap_grid = np.zeros((height, width), dtype=np.float32)
+    first_frame = None
 
     while cap.isOpened():
         success, frame = cap.read()
         if not success:
             break
+
+        if first_frame is None:
+            first_frame = frame.copy()
 
         # 1. Detect and track people
         results = model.track(
@@ -172,20 +228,25 @@ def run_analytics():
             current_count = z["zone"].current_count
             is_crowded = current_count >= z["threshold"]
             if is_crowded:
+                z["alert_frames"] += 1
                 crowded_zones.append(f"{z['name']} ({current_count}/{z['threshold']})")
 
-            # Turn zone border red on crowding alert; otherwise keep blue
             border_color = (0, 0, 255) if is_crowded else (220, 40, 20)
             cv2.polylines(frame, [z["poly"]], isClosed=True, color=border_color, thickness=3)
 
             zone_title = f"{z['name']} [{current_count}]"
             draw_outlined_text(frame, zone_title, z["label_pos"], font_scale=0.7)
 
-        # 3. Draw person boxes and per-person dwell timers
+        # 3. Draw person boxes, accumulate heatmap, and update per-person dwell timers
         if detections.tracker_id is not None:
             for idx, (tracker_id, box) in enumerate(zip(detections.tracker_id, detections.xyxy)):
                 x1, y1, x2, y2 = map(int, box)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (140, 90, 210), 2)
+
+                # Accumulate foot-position intensity for the spatial heatmap
+                foot_x = int((x1 + x2) / 2)
+                foot_y = int(y2)
+                cv2.circle(heatmap_grid, (foot_x, foot_y), radius=24, color=1, thickness=-1)
 
                 active_label = None
                 for z_idx, z in enumerate(zones):
@@ -212,7 +273,6 @@ def run_analytics():
             cv2.rectangle(frame, (15, 12), (width - 15, 52), (0, 0, 200), -1)
             cv2.putText(frame, alert_text, (25, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2, cv2.LINE_AA)
 
-        # Save processed frame to output video and display
         video_writer.write(frame)
         cv2.imshow("Retail Behavior Analytics", frame)
         if cv2.waitKey(1) & 0xFF == ord("q"):
@@ -221,7 +281,17 @@ def run_analytics():
     cap.release()
     video_writer.release()
     cv2.destroyAllWindows()
-    print(f"Annotated demo video saved to: {config.OUTPUT_VIDEO_PATH}")
+
+    # 5. Generate spatial heatmap, CSV summary, and dwell-time bar chart
+    if first_frame is not None:
+        save_heatmap(first_frame, heatmap_grid)
+    save_reports(zones, fps)
+
+    print("Analytics pipeline complete! Generated outputs:")
+    print(f" - Demo Video: {config.OUTPUT_VIDEO_PATH}")
+    print(f" - Heatmap:    {config.HEATMAP_PATH}")
+    print(f" - CSV Report: {config.REPORT_CSV_PATH}")
+    print(f" - Chart:      {config.CHART_PATH}")
 
 
 if __name__ == "__main__":
