@@ -1,0 +1,2 @@
+Model,Tracker,Resolution,Frames_Processed,Total_Time_Sec,Average_FPS,Total_Unique_Visitors
+yolo11n.pt,bytetrack.yaml,1270x720,1242,63.27,24.76,160

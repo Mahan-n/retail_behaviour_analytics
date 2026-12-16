@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import cv2
 import numpy as np
 import pandas as pd
@@ -110,10 +111,11 @@ def calibrate_zones():
         print("]\n======================================================\n")
 
 
-def initialize_zones(width: int, height: int):
+def initialize_zones(width: int, height: int, custom_thresholds: dict = None):
     """Scale polygon coordinates from config.py to match the input video resolution."""
     scale_x = width / config.REF_WIDTH
     scale_y = height / config.REF_HEIGHT
+    thresholds = custom_thresholds if custom_thresholds is not None else config.CROWD_THRESHOLDS
 
     zones = []
     for z in config.ZONES_CONFIG:
@@ -127,7 +129,7 @@ def initialize_zones(width: int, height: int):
             "poly": scaled_poly,
             "label_pos": scaled_label,
             "zone": zone_obj,
-            "threshold": config.CROWD_THRESHOLDS.get(z["name"], 4),
+            "threshold": thresholds.get(z["name"], 4),
             "dwell_frames": defaultdict(int),
             "alert_frames": 0,
         })
@@ -180,33 +182,49 @@ def save_reports(zones: list, fps: float):
     plt.tight_layout()
     plt.savefig(config.CHART_PATH, dpi=150)
     plt.close()
+    return df
 
 
-def run_analytics():
+def run_analytics(
+    video_path: str = None,
+    show_window: bool = True,
+    custom_thresholds: dict = None,
+    progress_callback=None,
+):
+    """Run full detection, tracking, dwell-time, FPS benchmarking, and report generation."""
+    target_video = video_path or config.VIDEO_PATH
     os.makedirs(os.path.dirname(config.OUTPUT_VIDEO_PATH), exist_ok=True)
 
     model = YOLO(config.MODEL_PATH)
-    cap = cv2.VideoCapture(config.VIDEO_PATH)
+    cap = cv2.VideoCapture(target_video)
 
     if not cap.isOpened():
-        raise FileNotFoundError(f"Could not open video file at {config.VIDEO_PATH}")
+        raise FileNotFoundError(f"Could not open video file at {target_video}")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     video_writer = cv2.VideoWriter(config.OUTPUT_VIDEO_PATH, fourcc, fps, (width, height))
 
-    zones = initialize_zones(width, height)
+    zones = initialize_zones(width, height, custom_thresholds=custom_thresholds)
     heatmap_grid = np.zeros((height, width), dtype=np.float32)
     first_frame = None
 
+    frame_idx = 0
+    unique_ids = set()
+    fps_samples = []
+    start_time = time.perf_counter()
+
     while cap.isOpened():
+        frame_start = time.perf_counter()
         success, frame = cap.read()
         if not success:
             break
 
+        frame_idx += 1
         if first_frame is None:
             first_frame = frame.copy()
 
@@ -240,10 +258,10 @@ def run_analytics():
         # 3. Draw person boxes, accumulate heatmap, and update per-person dwell timers
         if detections.tracker_id is not None:
             for idx, (tracker_id, box) in enumerate(zip(detections.tracker_id, detections.xyxy)):
+                unique_ids.add(int(tracker_id))
                 x1, y1, x2, y2 = map(int, box)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (140, 90, 210), 2)
 
-                # Accumulate foot-position intensity for the spatial heatmap
                 foot_x = int((x1 + x2) / 2)
                 foot_y = int(y2)
                 cv2.circle(heatmap_grid, (foot_x, foot_y), radius=24, color=1, thickness=-1)
@@ -267,31 +285,65 @@ def run_analytics():
                         thickness=2,
                     )
 
-        # 4. Display top alert banner if any zone is congested
+        # 4. Calculate real-time processing FPS and draw telemetry overlay
+        frame_elapsed = max(time.perf_counter() - frame_start, 1e-6)
+        inst_fps = 1.0 / frame_elapsed
+        fps_samples.append(inst_fps)
+
         if crowded_zones:
             alert_text = "CROWD ALERT: " + " | ".join(crowded_zones)
             cv2.rectangle(frame, (15, 12), (width - 15, 52), (0, 0, 200), -1)
             cv2.putText(frame, alert_text, (25, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2, cv2.LINE_AA)
+            telemetry_y = 80
+        else:
+            telemetry_y = 35
+
+        telemetry_text = f"FPS: {inst_fps:.1f} | Tracked Visitors: {len(unique_ids)}"
+        draw_outlined_text(frame, telemetry_text, (20, telemetry_y), font_scale=0.65, text_color=(0, 255, 180))
 
         video_writer.write(frame)
-        cv2.imshow("Retail Behavior Analytics", frame)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
+
+        if progress_callback is not None:
+            progress_callback(min(frame_idx / total_frames, 1.0), frame_idx, total_frames, inst_fps)
+
+        if show_window:
+            cv2.imshow("Retail Behavior Analytics", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+
+    total_elapsed = round(time.perf_counter() - start_time, 2)
+    avg_fps = round(float(np.mean(fps_samples)), 2) if fps_samples else 0.0
 
     cap.release()
     video_writer.release()
-    cv2.destroyAllWindows()
+    if show_window:
+        cv2.destroyAllWindows()
 
-    # 5. Generate spatial heatmap, CSV summary, and dwell-time bar chart
+    # 5. Generate spatial heatmap, CSV summary, bar chart, and system performance benchmark
     if first_frame is not None:
         save_heatmap(first_frame, heatmap_grid)
-    save_reports(zones, fps)
+    zone_df = save_reports(zones, fps)
+
+    perf_metrics = {
+        "Model": config.MODEL_PATH,
+        "Tracker": config.TRACKER_CONFIG,
+        "Resolution": f"{width}x{height}",
+        "Frames_Processed": frame_idx,
+        "Total_Time_Sec": total_elapsed,
+        "Average_FPS": avg_fps,
+        "Total_Unique_Visitors": len(unique_ids),
+    }
+    perf_path = os.path.join(os.path.dirname(config.REPORT_CSV_PATH), "performance_metrics.csv")
+    pd.DataFrame([perf_metrics]).to_csv(perf_path, index=False)
 
     print("Analytics pipeline complete! Generated outputs:")
-    print(f" - Demo Video: {config.OUTPUT_VIDEO_PATH}")
-    print(f" - Heatmap:    {config.HEATMAP_PATH}")
-    print(f" - CSV Report: {config.REPORT_CSV_PATH}")
-    print(f" - Chart:      {config.CHART_PATH}")
+    print(f" - Demo Video:  {config.OUTPUT_VIDEO_PATH}")
+    print(f" - Heatmap:     {config.HEATMAP_PATH}")
+    print(f" - Zone Report: {config.REPORT_CSV_PATH}")
+    print(f" - Chart:       {config.CHART_PATH}")
+    print(f" - Performance: {perf_path} (Avg FPS: {avg_fps})")
+
+    return zone_df, perf_metrics
 
 
 if __name__ == "__main__":
